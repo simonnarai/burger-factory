@@ -1,0 +1,8 @@
+/target/
+/.tmp/
+*.log
+.DS_Store
+**/*.rs.bk
+__pycache__/
+*.pyc
+scripts/bf-cluster.env

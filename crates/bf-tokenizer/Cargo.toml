@@ -1,0 +1,17 @@
+[package]
+name = "bf-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+unicode-normalization = "0.1"
+half.workspace = true
+image.workspace = true
+base64.workspace = true

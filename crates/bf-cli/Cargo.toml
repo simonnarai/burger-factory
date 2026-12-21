@@ -1,0 +1,38 @@
+[package]
+name = "bf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true
+bf-metal = { path = "../bf-metal" }
+bf-weights = { path = "../bf-weights" }
+bf-offload = { path = "../bf-offload" }
+bf-models = { path = "../bf-models" }
+bf-rdma = { path = "../bf-rdma" }
+bf-tokenizer = { path = "../bf-tokenizer" }
+bf-engine = { path = "../bf-engine" }
+bf-server = { path = "../bf-server" }
+bf-spec = { path = "../bf-spec" }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+futures = "0.3"
+tokio-stream = "0.1"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+base64.workspace = true
