@@ -604,6 +604,18 @@ enum ActiveBlock {
 // Route Handlers
 // ---------------------------------------------------------------------------
 
+/// Anthropic Messages API `usage.input_tokens` counts only uncached input tokens;
+/// total prompt tokens is `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`.
+fn anthropic_uncached_input_tokens(
+    prompt_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+) -> usize {
+    prompt_tokens.saturating_sub(
+        cache_read_input_tokens.saturating_add(cache_creation_input_tokens),
+    )
+}
+
 /// `POST /v1/messages`
 pub async fn messages(
     State(state): State<AppState>,
@@ -679,7 +691,8 @@ pub async fn messages(
                     ..
                 } => {
                     raw_finish_reason = finish_reason;
-                    input_tokens = prompt_tokens;
+                    input_tokens =
+                        anthropic_uncached_input_tokens(prompt_tokens, cached_tokens, 0);
                     output_tokens = completion_tokens;
                     cache_read_input_tokens = cached_tokens;
                     parser.notify_finish_reason(&raw_finish_reason);
@@ -879,7 +892,8 @@ pub async fn messages(
                     ..
                 } => {
                     raw_finish_reason = finish_reason;
-                    input_tokens = prompt_tokens;
+                    input_tokens =
+                        anthropic_uncached_input_tokens(prompt_tokens, cached_tokens, 0);
                     output_tokens = completion_tokens;
                     cache_read_input_tokens = cached_tokens;
                     parser.notify_finish_reason(&raw_finish_reason);
@@ -1099,7 +1113,7 @@ pub async fn count_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build_router, AuthConfig, MockBackend};
+    use crate::{build_router, AuthConfig, MockBackend, MockResponse};
     use axum::body::Body;
     use axum::http::{header, Method, Request, StatusCode};
     use base64::Engine as _;
@@ -1477,6 +1491,113 @@ mod tests {
         assert!(last.prompt.contains(&format!(
             "<｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/x.png</｜DSML｜ parameter>"
         )));
+    }
+
+    #[test]
+    fn anthropic_uncached_input_tokens_subtracts_cache_tokens_and_saturates() {
+        assert_eq!(anthropic_uncached_input_tokens(2209, 0, 0), 2209);
+        assert_eq!(anthropic_uncached_input_tokens(2209, 2208, 0), 1);
+        assert_eq!(anthropic_uncached_input_tokens(2209, 1000, 500), 709);
+        assert_eq!(anthropic_uncached_input_tokens(100, 150, 0), 0);
+        assert_eq!(anthropic_uncached_input_tokens(100, 60, 60), 0);
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_usage_excludes_cached_tokens_non_streaming_and_streaming() {
+        let backend = Arc::new(MockBackend::new());
+        // Call 1 (non-streaming, cache miss): 2209 total, 0 cached
+        backend.push_response(
+            MockResponse::text("OK")
+                .with_prompt_tokens(2209)
+                .with_cached_tokens(0),
+        );
+        // Call 2 (non-streaming, cache hit): 2209 total, 2208 cached
+        backend.push_response(
+            MockResponse::text("OK")
+                .with_prompt_tokens(2209)
+                .with_cached_tokens(2208),
+        );
+        // Call 3 (streaming, cache hit): 2209 total, 2208 cached
+        backend.push_response(
+            MockResponse::text("OK")
+                .with_prompt_tokens(2209)
+                .with_cached_tokens(2208),
+        );
+
+        let app = build_router(AppState {
+            backend,
+            auth: AuthConfig::none(),
+        });
+
+        let base_payload = serde_json::json!({
+            "model": "DeepSeek-V4.1-Flash",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": false
+        });
+
+        // Non-streaming Call 1 (cache miss)
+        let res1 = app
+            .clone()
+            .oneshot(json_post("/v1/messages", &base_payload))
+            .await
+            .unwrap();
+        assert_eq!(res1.status(), StatusCode::OK);
+        let bytes1 = res1.into_body().collect().await.unwrap().to_bytes();
+        let body1: Value = serde_json::from_slice(&bytes1).unwrap();
+        assert_eq!(body1["usage"]["input_tokens"], 2209);
+        assert_eq!(body1["usage"]["cache_read_input_tokens"], 0);
+
+        // Non-streaming Call 2 (cache hit)
+        let res2 = app
+            .clone()
+            .oneshot(json_post("/v1/messages", &base_payload))
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::OK);
+        let bytes2 = res2.into_body().collect().await.unwrap().to_bytes();
+        let body2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(body2["usage"]["input_tokens"], 1);
+        assert_eq!(body2["usage"]["cache_read_input_tokens"], 2208);
+        assert_eq!(
+            body2["usage"]["input_tokens"].as_u64().unwrap()
+                + body2["usage"]["cache_read_input_tokens"].as_u64().unwrap(),
+            2209
+        );
+
+        // Streaming Call 3 (cache hit)
+        let mut stream_payload = base_payload;
+        stream_payload["stream"] = serde_json::json!(true);
+        let res3 = app
+            .oneshot(json_post("/v1/messages", &stream_payload))
+            .await
+            .unwrap();
+        assert_eq!(res3.status(), StatusCode::OK);
+        let raw = String::from_utf8(
+            res3.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        let mut start_usage = None;
+        let mut delta_usage = None;
+        let mut cur_event: Option<String> = None;
+        for line in raw.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                cur_event = Some(ev.trim().to_string());
+            } else if let Some(data) = line.strip_prefix("data:") {
+                let parsed: Value = serde_json::from_str(data.trim()).unwrap();
+                match cur_event.as_deref() {
+                    Some("message_start") => start_usage = Some(parsed["message"]["usage"].clone()),
+                    Some("message_delta") => delta_usage = Some(parsed["usage"].clone()),
+                    _ => {}
+                }
+            }
+        }
+        let start_u = start_usage.expect("message_start usage");
+        assert_eq!(start_u["input_tokens"], 0);
+        assert_eq!(start_u["cache_read_input_tokens"], 0);
+        let delta_u = delta_usage.expect("message_delta usage");
+        assert_eq!(delta_u["input_tokens"], 1);
+        assert_eq!(delta_u["cache_read_input_tokens"], 2208);
     }
 
 }

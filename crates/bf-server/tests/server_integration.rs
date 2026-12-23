@@ -742,7 +742,7 @@ async fn anthropic_messages_non_streaming_thinking_text_and_tool_use() {
     assert_eq!(body["role"], "assistant");
     assert_eq!(body["model"], "DeepSeek-V4.1-Flash");
     assert_eq!(body["stop_reason"], "tool_use");
-    assert_eq!(body["usage"]["input_tokens"], 200);
+    assert_eq!(body["usage"]["input_tokens"], 50);
     assert_eq!(body["usage"]["cache_read_input_tokens"], 150);
 
     let blocks = body["content"].as_array().unwrap();
@@ -829,11 +829,16 @@ async fn anthropic_messages_streaming_sse_event_sequence() {
     let mut tool_json = String::new();
     let mut tool_name = None;
     let mut stop_reason = None;
+    let mut input_tokens = 0usize;
     let mut cache_read = 0usize;
 
     for frame in &frames {
         let data: Value = serde_json::from_str(&frame.data).unwrap();
         match frame.event.as_deref() {
+            Some("message_start") => {
+                assert_eq!(data["message"]["usage"]["input_tokens"], 0);
+                assert_eq!(data["message"]["usage"]["cache_read_input_tokens"], 0);
+            }
             Some("content_block_start") => {
                 let idx = data["index"].as_u64().unwrap() as usize;
                 let ty = data["content_block"]["type"].as_str().unwrap().to_string();
@@ -859,6 +864,7 @@ async fn anthropic_messages_streaming_sse_event_sequence() {
             }
             Some("message_delta") => {
                 stop_reason = data["delta"]["stop_reason"].as_str().map(str::to_string);
+                input_tokens = data["usage"]["input_tokens"].as_u64().unwrap() as usize;
                 cache_read = data["usage"]["cache_read_input_tokens"].as_u64().unwrap() as usize;
             }
             _ => {}
@@ -882,6 +888,7 @@ async fn anthropic_messages_streaming_sse_event_sequence() {
         json!({"cmd": "uname -a"})
     );
     assert_eq!(stop_reason.as_deref(), Some("tool_use"));
+    assert_eq!(input_tokens, 55);
     assert_eq!(cache_read, 40);
 }
 
